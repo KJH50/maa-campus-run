@@ -93,14 +93,13 @@ def run_window_once(cfg: dict, logger: logging.Logger, log_dir: Path, run_once,
                     now_fn=datetime.now, sleep_fn=time.sleep, record: bool = True) -> int:
     """DSH 兼容模式：本次触发只处理当前（或下一个）时间段，执行一次后退出。
 
-    DSH 定时任务无法生成随机时间，可在每个时间段起点附近触发，
-    本函数负责在区间内随机等待、执行一次并记录该时间段完成状态。
-    record=False 时不写/不读该时间段的完成状态（无痕执行）。
+    run_windows 可配置 instances 指定该时间段只跑哪些模拟器；run_once(instances)
+    的 instances 为 None 时表示该时间段所有实例。record=False 时不写/不读完成状态。
     """
-    from .schedule import ensure_windows_state, save_windows_state, window_key
+    from .schedule import ensure_windows_state, save_windows_state, window_key, window_specs
 
-    bounds_list = all_windows(cfg)
-    if not bounds_list:
+    specs = window_specs(cfg)
+    if not specs:
         logger.error("未配置 run_windows，--window-once 需要先配置时间段")
         return 1
 
@@ -108,28 +107,29 @@ def run_window_once(cfg: dict, logger: logging.Logger, log_dir: Path, run_once,
     day = now.date()
     active = None
     upcoming = None
-    for bounds in bounds_list:
-        (h1, m1), (h2, m2) = bounds
+    for spec in specs:
+        (h1, m1), (h2, m2) = spec["bounds"]
         start_dt = now.replace(hour=h1, minute=m1, second=0, microsecond=0)
         end_dt = now.replace(hour=h2, minute=m2, second=0, microsecond=0)
         if start_dt <= now <= end_dt:
-            active = (bounds, start_dt, end_dt)
+            active = (spec, start_dt, end_dt)
             break
         if start_dt > now and upcoming is None:
-            upcoming = (bounds, start_dt, end_dt)
+            upcoming = (spec, start_dt, end_dt)
 
     if active is None:
         if upcoming is None:
             logger.info("今日所有时间段已结束（当前 %s），无待执行时间段", now.strftime("%H:%M"))
             return 0
-        bounds, start_dt, end_dt = upcoming
-        key = window_key(bounds)
+        spec, start_dt, end_dt = upcoming
+        key = window_key(spec["bounds"])
         logger.info("当前不在时间段内，等待下一个时间段 %s 开始（%s）", key, start_dt.strftime("%H:%M"))
         while now_fn() < start_dt:
             sleep_fn(min(30, max(1, (start_dt - now_fn()).total_seconds())))
     else:
-        bounds, start_dt, end_dt = active
+        spec, start_dt, end_dt = active
 
+    bounds = spec["bounds"]
     key = window_key(bounds)
     state = ensure_windows_state(cfg, day, log_dir)
     entry = state.get(key) or {}
@@ -140,6 +140,8 @@ def run_window_once(cfg: dict, logger: logging.Logger, log_dir: Path, run_once,
         logger.info("时间段 %s 已标记错过，跳过", key)
         return 0
 
+    if spec.get("instances"):
+        logger.info("时间段 %s 指定实例：%s", key, "、".join(spec["instances"]))
     target_txt = str(entry.get("target") or f"{bounds[0][0]:02d}:{bounds[0][1]:02d}")
     th, tm = (int(x) for x in target_txt.split(":"))
     now = now_fn()
@@ -157,7 +159,7 @@ def run_window_once(cfg: dict, logger: logging.Logger, log_dir: Path, run_once,
             sleep_fn(min(30, max(1, (target_dt - now_fn()).total_seconds())))
 
     logger.info("时间段 %s：开始执行（计划时间 %s）", key, target_txt)
-    code = run_once()
+    code = run_once(spec.get("instances"))
     if code == 0 and record:
         entry["done"] = True
     state[key] = entry
@@ -171,17 +173,19 @@ def run_multi_window_day(cfg: dict, logger: logging.Logger, log_dir: Path, run_o
                          now_fn=datetime.now, sleep_fn=time.sleep, record: bool = True) -> int:
     """多时间段模式：当天每个时间段最多执行一次（区间内随机时间），返回汇总退出码。
 
-    record=False 时不写/不读时间段完成状态（无痕执行，允许重复跑）。
+    run_windows 可配置 instances 指定该时间段只跑哪些模拟器；run_once(instances)
+    的 instances 为 None 时表示该时间段所有实例。record=False 时不写/不读完成状态。
     """
     from .parallel import aggregate_exit
-    from .schedule import ensure_windows_state, save_windows_state, window_key
+    from .schedule import ensure_windows_state, save_windows_state, window_key, window_specs
 
     day = now_fn().date()
-    bounds_list = all_windows(cfg)
+    specs = window_specs(cfg)
     state = ensure_windows_state(cfg, day, log_dir)
     results: list[tuple[str, int]] = []
 
-    for bounds in bounds_list:
+    for spec in specs:
+        bounds = spec["bounds"]
         key = window_key(bounds)
         entry = state.get(key) or {}
         if record and entry.get("done"):
@@ -210,8 +214,12 @@ def run_multi_window_day(cfg: dict, logger: logging.Logger, log_dir: Path, run_o
             while now_fn() < target_dt:
                 sleep_fn(min(30, max(1, (target_dt - now_fn()).total_seconds())))
 
-        logger.info("时间段 %s：开始执行（计划时间 %s）", key, target_txt)
-        code = run_once()
+        if spec.get("instances"):
+            logger.info("时间段 %s：开始执行（计划时间 %s，实例：%s）",
+                        key, target_txt, "、".join(spec["instances"]))
+        else:
+            logger.info("时间段 %s：开始执行（计划时间 %s）", key, target_txt)
+        code = run_once(spec.get("instances"))
         results.append((key, code))
         if code == 0 and record:
             entry["done"] = True
@@ -227,6 +235,28 @@ def run_multi_window_day(cfg: dict, logger: logging.Logger, log_dir: Path, run_o
     logger.info("多时间段模式结束：%s（汇总退出码 %s）",
                 "，".join(f"{key}={code}" for key, code in results), result)
     return result
+
+
+def _filter_windows_for_selected_instance(cfg: dict, name: str) -> None:
+    """--instance 单实例执行时，只保留分配给该实例（或未分配）的时间段。"""
+    raw = cfg.get("run_windows")
+    if not isinstance(raw, list):
+        return
+    kept: list[dict] = []
+    for win in raw:
+        if not isinstance(win, dict):
+            kept.append(win)
+            continue
+        names = win.get("instances")
+        if names is not None and not isinstance(names, list):
+            kept.append(dict(win))  # 保留非法值，交给 validate_config 报错
+            continue
+        if names is not None and name not in [str(n).strip() for n in names]:
+            continue
+        clean = dict(win)
+        clean.pop("instances", None)
+        kept.append(clean)
+    cfg["run_windows"] = kept
 
 
 def apply_instance_selection(cfg: dict, selector: str) -> None:
@@ -251,6 +281,7 @@ def apply_instance_selection(cfg: dict, selector: str) -> None:
         raise ValueError(f"找不到实例 {selector!r}（可用：{names}）")
     apply_instance(cfg, chosen, chosen_index)
     cfg["instances"] = []
+    _filter_windows_for_selected_instance(cfg, cfg["instance_name"])
 
 
 def cmd_probe(cfg: dict, logger: logging.Logger, text: str, focus: str | None,
@@ -414,11 +445,11 @@ def main() -> int:
             if len(instances) >= 2:
                 from .parallel import run_parallel
 
-                def run_once():
+                def run_once(names=None):
                     return run_parallel(cfg, logger, Path(args.config).resolve(), force=True,
-                                        record=not args.no_record)
+                                        record=not args.no_record, only=names)
             else:
-                def run_once():
+                def run_once(names=None):
                     return run_flow(cfg, logger, False, skip_start=False, force=True,
                                     record=not args.no_record)
             code = run_window_once(cfg, logger, BASE / cfg.get("log_dir", "logs"), run_once,
@@ -434,11 +465,11 @@ def main() -> int:
                 if len(instances) >= 2:
                     from .parallel import run_parallel
 
-                    def run_once():
+                    def run_once(names=None):
                         return run_parallel(cfg, logger, Path(args.config).resolve(), force=True,
-                                            record=not args.no_record)
+                                            record=not args.no_record, only=names)
                 else:
-                    def run_once():
+                    def run_once(names=None):
                         return run_flow(cfg, logger, False, skip_start=False, force=True,
                                         record=not args.no_record)
                 code = run_multi_window_day(cfg, logger, BASE / cfg.get("log_dir", "logs"),

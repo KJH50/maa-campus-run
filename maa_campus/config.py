@@ -6,7 +6,7 @@ import json
 import re
 from pathlib import Path
 
-from .schedule import all_windows, parse_hhmm, window_bounds
+from .schedule import all_windows, parse_hhmm, window_bounds, window_specs
 
 DEFAULTS: dict = {
     "adb_path": "",
@@ -158,6 +158,8 @@ def apply_instance(cfg: dict, inst: dict, index: int = 0) -> None:
     if inst.get("mumu_index") is not None:
         cfg["mumu_index"] = int(inst["mumu_index"])
     cfg["instance_name"] = str(inst.get("name") or f"instance{index + 1}")
+    if inst.get("max_runs") is not None:
+        cfg["max_runs"] = int(inst["max_runs"])
     login = inst.get("login")
     if isinstance(login, dict) and login:
         campus = cfg.setdefault("campus", {})
@@ -193,6 +195,20 @@ def validate_config(cfg: dict) -> None:
         all_windows(cfg)
     except ValueError as e:
         raise ValueError(f"run_windows 配置错误：{e}") from e
+    specs = window_specs(cfg)
+    instances = cfg.get("instances") or []
+    instance_names = [str(inst.get("name") or f"instance{j + 1}").strip()
+                      for j, inst in enumerate(instances)]
+    for spec in specs:
+        if spec["instances"] is None:
+            continue
+        if len(instances) < 2:
+            raise ValueError(f"run_windows[{spec['index']}].instances 需要配置至少 2 个 "
+                             "instances（单实例无需指定）")
+        unknown = [n for n in spec["instances"] if n not in instance_names]
+        if unknown:
+            raise ValueError(f"run_windows[{spec['index']}].instances 含未知实例："
+                             f"{'、'.join(unknown)}（可用：{'、'.join(instance_names)}）")
     if cfg.get("run_window") and cfg.get("run_windows"):
         raise ValueError("run_window 与 run_windows 只能设置一个")
     if cfg.get("target_distance_km") is not None and float(cfg["target_distance_km"]) <= 0:
@@ -244,5 +260,12 @@ def validate_config(cfg: dict) -> None:
                 for key in ("username", "password"):
                     if login.get(key) is not None and not isinstance(login[key], str):
                         raise ValueError(f"instances[{i}].login.{key} 必须是字符串")
+            if "max_runs" in inst:
+                try:
+                    max_runs = int(inst["max_runs"])
+                except (TypeError, ValueError):
+                    raise ValueError(f"instances[{i}].max_runs 必须是整数") from None
+                if max_runs < 0:
+                    raise ValueError(f"instances[{i}].max_runs 不能为负数")
     if missing:
         raise ValueError("缺少必填配置：" + "、".join(missing))

@@ -56,17 +56,34 @@ def build_child_cmd(config_path: str | Path, dry: bool, skip_start: bool, force:
 
 def run_parallel(cfg: dict, logger: logging.Logger, config_path: str | Path,
                  dry: bool = False, skip_start: bool = False, force: bool = False,
-                 record: bool = True) -> int:
-    """并行执行 config.instances；返回汇总退出码。"""
+                 record: bool = True, only: list[str] | None = None) -> int:
+    """并行执行 config.instances；返回汇总退出码。
+
+    only 为实例名列表时只运行这些实例（用于 run_windows 按时间段分配模拟器）；
+    子进程仍使用 instances 中的原始序号（MAA_CAMPUS_INSTANCE），避免配置错位。
+    """
     instances = cfg.get("instances") or []
-    if len(instances) < 2:
-        logger.error("并行模式需要至少 2 个 instances 配置")
-        return 1
+    names = [str(inst.get("name") or f"instance{i + 1}") for i, inst in enumerate(instances)]
+    if only is not None:
+        wanted = [str(x) for x in only]
+        unknown = [x for x in wanted if x not in names]
+        if unknown:
+            logger.error("未知实例：%s（可用：%s）", "、".join(unknown), "、".join(names))
+            return 1
+        selected = [(i, inst) for i, inst in enumerate(instances) if names[i] in wanted]
+        if not selected:
+            logger.error("时间段没有可运行的实例：%s", "、".join(wanted))
+            return 1
+    else:
+        selected = list(enumerate(instances))
+        if len(selected) < 2:
+            logger.error("并行模式需要至少 2 个 instances 配置")
+            return 1
 
     cmd = build_child_cmd(config_path, dry, skip_start, force, record)
     procs: list[tuple[str, subprocess.Popen]] = []
-    for i, inst in enumerate(instances):
-        name = str(inst.get("name") or f"instance{i + 1}")
+    for pos, (i, inst) in enumerate(selected):
+        name = names[i]
         env = os.environ.copy()
         env["MAA_CAMPUS_INSTANCE"] = str(i)
         env["MAA_CAMPUS_PARALLEL"] = "1"
@@ -74,7 +91,7 @@ def run_parallel(cfg: dict, logger: logging.Logger, config_path: str | Path,
         logger.info("启动并行实例 %s：adb=%s，mumu_index=%s%s", name,
                     inst.get("adb_serial"), inst.get("mumu_index"),
                     "，使用实例级登录账号" if inst.get("login") else "")
-        delay = _stagger_delay(cfg, i)
+        delay = _stagger_delay(cfg, pos)
         if delay > 0:
             logger.info("错峰启动：%.1f 秒后启动实例 %s（降低双实例同时冷启动/渲染的峰值）",
                         delay, name)

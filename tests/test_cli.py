@@ -44,6 +44,20 @@ def test_select_instance_without_instances():
         cli.apply_instance_selection(cfg, "mumu-1")
 
 
+def test_select_instance_filters_run_windows():
+    cfg = _cfg()
+    cfg["run_windows"] = [
+        {"start": "07:00", "end": "08:00", "instances": ["mumu-1"]},
+        {"start": "12:00", "end": "13:00", "instances": ["mumu-2"]},
+        {"start": "21:00", "end": "22:00"},
+    ]
+    cli.apply_instance_selection(cfg, "mumu-1")
+    assert cfg["run_windows"] == [
+        {"start": "07:00", "end": "08:00"},
+        {"start": "21:00", "end": "22:00"},
+    ]
+
+
 def test_logout_requires_instance_for_multi(monkeypatch, capsys):
     monkeypatch.setattr(cli, "load_config", lambda path: _cfg())
     monkeypatch.delenv("MAA_CAMPUS_INSTANCE", raising=False)

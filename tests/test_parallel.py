@@ -63,3 +63,37 @@ def test_run_parallel_staggers_instances(monkeypatch):
            "instance_start_stagger_seconds": 20}
     assert parallel.run_parallel(cfg, logging.getLogger("t"), "cfg.json") == 0
     assert sleeps == [20]
+
+
+def _two_instances():
+    return {"instances": [{"name": "mumu-1", "adb_serial": "127.0.0.1:16416", "mumu_index": 1},
+                          {"name": "mumu-2", "adb_serial": "127.0.0.1:16448", "mumu_index": 2}],
+            "instance_start_stagger_seconds": 0}
+
+
+def test_run_parallel_only_selected_instance(monkeypatch):
+    envs = []
+
+    class FakePopen:
+        def __init__(self, *args, **kwargs):
+            self.stdout = iter(())
+            envs.append(kwargs["env"]["MAA_CAMPUS_INSTANCE"])
+
+        def wait(self):
+            return 0
+
+    monkeypatch.setattr(parallel.subprocess, "Popen", FakePopen)
+    monkeypatch.setattr(parallel.time, "sleep", lambda seconds: None)
+    assert parallel.run_parallel(_two_instances(), logging.getLogger("t"), "cfg.json",
+                                 only=["mumu-2"]) == 0
+    assert envs == ["1"]  # 仍使用 instances 中的原始序号
+
+
+def test_run_parallel_only_unknown_instance(monkeypatch):
+    assert parallel.run_parallel(_two_instances(), logging.getLogger("t"), "cfg.json",
+                                 only=["mumu-9"]) == 1
+
+
+def test_run_parallel_requires_two_without_only():
+    cfg = {"instances": [{"name": "mumu-1", "adb_serial": "127.0.0.1:16416", "mumu_index": 1}]}
+    assert parallel.run_parallel(cfg, logging.getLogger("t"), "cfg.json") == 1

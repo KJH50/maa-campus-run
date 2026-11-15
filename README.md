@@ -130,13 +130,13 @@ python -m venv .venv
 |---|---|
 | `adb_path` / `adb_serial` | adb 路径与 MuMu 实例地址（必填） |
 | `mumu_manager` / `mumu_index` | 模拟器未启动时自动拉起（可留空） |
-| `instances` | 多模拟器并行配置（数组，≥2 项时自动并行）；每项 `{name, adb_serial, mumu_index}`，可选 `login` 为该实例单独配置统一身份认证账号，为空则单实例运行 |
+| `instances` | 多模拟器并行配置（数组，≥2 项时自动并行）；每项 `{name, adb_serial, mumu_index}`，可选 `login` 单独配置统一身份认证账号、`max_runs` 单独设置每日上限，为空则单实例运行 |
 | `instance_start_stagger_seconds` / `run_lock_stale_seconds` | 双实例错峰启动间隔（默认 20 秒）；实例运行锁过期时间（默认 1800 秒） |
 | `emulator_boot_timeout_seconds` / `emulator_restart_on_fail` | 冷启动等待上限（秒，默认 `300`）；超时后是否重启实例一次再重试（默认 `true`） |
 | `refresh_window_on_start` | 连接/启动完成后自动 `show_window` 并微调窗口尺寸刷新渲染（修复画面错位），默认 `true` |
 | `start_time` | 每天几点执行，默认 `07:00`（`run.py` 自身定时与 Windows 计划任务使用） |
 | `run_window` | 可选：每日时间区间内随机执行，如 `{"start":"07:00","end":"08:30"}`；设置后 `run.py`（不带 `--now`）会在区间内随机取一个时间，详见下方「定时方式」 |
-| `run_windows` | 可选：一天多个时间段，如 `[{...},{...}]`；每个时间段各执行一次（各自区间内随机时间），与 `run_window` 互斥 |
+| `run_windows` | 可选：一天多个时间段，如 `[{...},{...}]`；每个时间段各执行一次（各自区间内随机时间），与 `run_window` 互斥；每项可加 `instances` 指定该时间段只跑哪些模拟器 |
 | `target_distance_km` | 目标距离（公里），默认 `2.0` |
 | `max_runs` | 最高跑步次数（读取校园跑界面「已跑 X 次」或首页「26次/60次」，达到后跳过；`0` 表示不限制） |
 | `run_count_patterns` / `log_run_count` | 自定义「已跑次数」OCR 正则（默认支持「已跑 X 次」「X次/Y次」等）；是否每次记录识别到的次数（默认 `false`） |
@@ -236,6 +236,7 @@ python -m venv .venv
 - 运行时会自动按时间先后排序执行（上例实际顺序：06:30-07:30 → 09:00-10:00 → 12:00-13:00）；
 - 每个时间段的随机时间与完成状态保存在 `logs/.run_windows_state.json`：当天重启会跳过已完成的时间段、继续未完成的时间段；
 - 时间段之间不能重叠；`run_window` 与 `run_windows` 只能设置一个；
+- 多开时每个时间段可加 `instances` 指定只跑哪些模拟器（详见下方「多模拟器并行」）；不写则所有实例都跑；
 - 多时间段模式下每个时间段都会跑一次（会产生多条跑步记录），`skip_if_success_today` 不再阻止后续时间段；
 - Windows 计划任务会在**第一个时间段起点**触发 `run.py`（`install_task.ps1` 自动识别）。
 
@@ -353,6 +354,28 @@ RRULE:FREQ=DAILY;BYHOUR=6,9,12;BYMINUTE=30
 - 退出码汇总：全部成功 `0`；任一 `3`（登录/开始/结束/关闭失败）→ `3`；否则任一 `2`（超时/未达标）→ `2`；否则 `1`；
 - `instances` 为空或只有 1 项时，行为与原来的单实例模式完全一致（`--force`、`--dry`、`--wait-finish` 对每个实例分别生效）。
 - 临时只跑其中一台：加 `--instance mumu-1`（或序号 `1`），其余实例不启动；该参数对 `--now`、`--window-once` 与定时模式均生效。
+
+### 按模拟器分配时间段与每日次数
+
+`run_windows[].instances` 给每个时间段指定执行的模拟器，`instances[].max_runs` 给每台模拟器单独设置每日上限，组合起来即可让不同虚拟机跑不同时间段、不同次数：
+
+```json
+"run_windows": [
+  {"start": "06:30", "end": "07:30", "instances": ["mumu-1"]},
+  {"start": "12:00", "end": "13:00", "instances": ["mumu-2"]},
+  {"start": "21:00", "end": "22:00", "instances": ["mumu-1"]}
+],
+"instances": [
+  {"name": "mumu-1", "adb_serial": "127.0.0.1:16416", "mumu_index": 1, "max_runs": 2},
+  {"name": "mumu-2", "adb_serial": "127.0.0.1:16448", "mumu_index": 2, "max_runs": 1}
+]
+```
+
+- 上例：`mumu-1` 在 06:30、21:00 各跑 1 次（2 次/天），`mumu-2` 只在 12:00 跑 1 次（1 次/天）；
+- 某时间段不写 `instances` 时，该时间段所有实例都跑（与旧行为一致）；
+- `instances[].max_runs` 覆盖全局 `max_runs`，按各自「已跑次数」判断；
+- 时间段仍不可重叠；`instances` 中名字必须与 `instances[].name` 一致；
+- 常驻 `run.py`、`--window-once` 都会按该分配执行；`run.py --now` 仍是立即跑全部（或 `--instance` 指定的一台）。
 
 ## 流程细节（pipeline）
 

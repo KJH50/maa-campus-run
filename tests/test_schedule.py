@@ -90,6 +90,80 @@ def test_all_windows_sorted_and_validated():
                                               {"start": "08:00", "end": "10:00"}]})
 
 
+def test_window_specs_with_instances():
+    cfg = {"run_windows": [
+        {"start": "12:00", "end": "13:00", "instances": ["mumu-2", "mumu-1"]},
+        {"start": "07:00", "end": "08:00", "instances": ["mumu-1"]},
+    ]}
+    specs = schedule.window_specs(cfg)
+    assert [s["bounds"] for s in specs] == [((7, 0), (8, 0)), ((12, 0), (13, 0))]
+    assert specs[0]["instances"] == ["mumu-1"]
+    assert schedule.window_instances(cfg, ((7, 0), (8, 0))) == ["mumu-1"]
+    assert schedule.window_instances(cfg, ((9, 0), (10, 0))) is None
+
+
+def test_window_specs_rejects_bad_instances():
+    with pytest.raises(ValueError, match="非空数组"):
+        schedule.window_specs({"run_windows": [{"start": "07:00", "end": "08:00",
+                                                "instances": []}]})
+    with pytest.raises(ValueError, match="重复"):
+        schedule.window_specs({"run_windows": [{"start": "07:00", "end": "08:00",
+                                                "instances": ["a", "a"]}]})
+
+
+def test_validate_window_instances_unknown():
+    cfg = _base_cfg(instances=[
+        {"name": "mumu-1", "adb_serial": "127.0.0.1:1", "mumu_index": 1},
+        {"name": "mumu-2", "adb_serial": "127.0.0.1:2", "mumu_index": 2},
+    ], run_windows=[{"start": "07:00", "end": "08:00", "instances": ["mumu-3"]}])
+    with pytest.raises(ValueError, match="未知实例"):
+        validate_config(cfg)
+
+
+def test_validate_window_instances_requires_multi_instance():
+    cfg = _base_cfg(run_windows=[{"start": "07:00", "end": "08:00",
+                                  "instances": ["mumu-1"]}])
+    with pytest.raises(ValueError, match="至少 2 个"):
+        validate_config(cfg)
+
+
+def test_run_multi_window_day_passes_window_instances(tmp_path):
+    cfg = {"run_windows": [{"start": "07:00", "end": "08:00", "instances": ["mumu-1"]},
+                           {"start": "12:00", "end": "13:00"}]}
+    clock = {"now": datetime(2026, 1, 1, 6, 0)}
+    seen = []
+
+    def run_once(names=None):
+        seen.append(names)
+        return 0
+
+    def sleep_fn(seconds):
+        clock["now"] += timedelta(seconds=seconds)
+
+    code = cli.run_multi_window_day(cfg, logging.getLogger("t"), tmp_path, run_once,
+                                    now_fn=lambda: clock["now"], sleep_fn=sleep_fn)
+    assert code == 0
+    assert seen == [["mumu-1"], None]
+
+
+def test_run_window_once_passes_window_instances(tmp_path):
+    cfg = {"run_windows": [{"start": "07:00", "end": "08:00", "instances": ["mumu-1"]}]}
+    clock = {"now": datetime(2026, 1, 1, 7, 10)}
+    seen = []
+
+    def run_once(names=None):
+        seen.append(names)
+        return 0
+
+    def sleep_fn(seconds):
+        clock["now"] += timedelta(seconds=seconds)
+
+    code = cli.run_window_once(cfg, logging.getLogger("t"), tmp_path, run_once,
+                               now_fn=lambda: clock["now"], sleep_fn=sleep_fn)
+    assert code == 0
+    assert seen == [["mumu-1"]]
+
+
 def test_validate_rejects_run_window_and_run_windows_together():
     cfg = _base_cfg(run_window={"start": "07:00", "end": "08:00"},
                     run_windows=[{"start": "12:00", "end": "13:00"}])
@@ -121,7 +195,7 @@ def test_run_multi_window_day_executes_each_window(tmp_path):
 
     calls = []
 
-    def run_once():
+    def run_once(names=None):
         calls.append(clock["now"])
         return 0
 
@@ -143,7 +217,7 @@ def test_run_multi_window_day_skips_done_on_restart(tmp_path):
 
     calls = []
 
-    def run_once():
+    def run_once(names=None):
         calls.append(clock["now"])
         return 0
 
@@ -165,7 +239,7 @@ def test_run_multi_window_day_continues_after_failure(tmp_path):
     def sleep_fn(seconds):
         clock["now"] += timedelta(seconds=seconds)
 
-    def run_once():
+    def run_once(names=None):
         return codes.pop(0)
 
     assert cli.run_multi_window_day(_multi_cfg(), logging.getLogger("t"), tmp_path, run_once,
@@ -176,7 +250,7 @@ def test_run_multi_window_day_missed_windows_are_skipped(tmp_path):
     clock = {"now": datetime(2026, 1, 1, 14, 0)}
     calls = []
 
-    def run_once():
+    def run_once(names=None):
         calls.append("run")
         return 0
 
@@ -201,7 +275,7 @@ def test_run_window_once_active_window_runs_once(tmp_path):
 
     calls = []
 
-    def run_once():
+    def run_once(names=None):
         calls.append(clock["now"])
         return 0
 
@@ -224,7 +298,7 @@ def test_run_window_once_waits_for_upcoming_window(tmp_path):
 
     calls = []
 
-    def run_once():
+    def run_once(names=None):
         calls.append(clock["now"])
         return 0
 
@@ -237,7 +311,7 @@ def test_run_window_once_waits_for_upcoming_window(tmp_path):
 def test_run_window_once_after_all_windows_returns_0(tmp_path):
     calls = []
     code = cli.run_window_once(_window_once_cfg(), logging.getLogger("t"), tmp_path,
-                               lambda: calls.append("run") or 0,
+                               lambda names=None: calls.append("run") or 0,
                                now_fn=lambda: datetime(2026, 1, 1, 14, 0),
                                sleep_fn=lambda s: None)
     assert code == 0
@@ -246,7 +320,7 @@ def test_run_window_once_after_all_windows_returns_0(tmp_path):
 
 def test_run_window_once_without_windows_returns_1(tmp_path):
     code = cli.run_window_once({}, logging.getLogger("t"), tmp_path,
-                               lambda: 0, now_fn=lambda: datetime(2026, 1, 1, 7, 0),
+                               lambda names=None: 0, now_fn=lambda: datetime(2026, 1, 1, 7, 0),
                                sleep_fn=lambda s: None)
     assert code == 1
 
@@ -262,7 +336,7 @@ def test_run_window_once_no_record_runs_again(tmp_path):
 
     calls = []
 
-    def run_once():
+    def run_once(names=None):
         calls.append(clock["now"])
         return 0
 
@@ -286,7 +360,7 @@ def test_run_multi_window_day_no_record_reruns(tmp_path):
 
     calls = []
 
-    def run_once():
+    def run_once(names=None):
         calls.append(clock["now"])
         return 0
 

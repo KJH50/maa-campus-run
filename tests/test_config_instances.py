@@ -69,6 +69,30 @@ def test_validate_instance_login_enabled_must_be_bool():
         config.validate_config(cfg)
 
 
+def test_apply_instance_max_runs_override():
+    cfg = _cfg()
+    inst = {"name": "mumu-2", "adb_serial": "127.0.0.1:16448", "mumu_index": 2,
+            "max_runs": 1}
+    config.apply_instance(cfg, inst, 1)
+    assert cfg["max_runs"] == 1
+
+
+def test_validate_instance_max_runs_must_be_int():
+    cfg = _cfg()
+    cfg["instances"] = [{"name": "mumu-1", "adb_serial": "127.0.0.1:16416",
+                         "max_runs": "abc"}]
+    with pytest.raises(ValueError, match="max_runs 必须是整数"):
+        config.validate_config(cfg)
+
+
+def test_validate_instance_max_runs_negative():
+    cfg = _cfg()
+    cfg["instances"] = [{"name": "mumu-1", "adb_serial": "127.0.0.1:16416",
+                         "max_runs": -1}]
+    with pytest.raises(ValueError, match="不能为负数"):
+        config.validate_config(cfg)
+
+
 def test_instance_selection_applies_login():
     cfg = _cfg()
     cfg["campus"]["login"] = {"enabled": True, "username": "global", "password": "gp"}

@@ -27,6 +27,7 @@
 - 单实例选择：新增 `--instance <name|1-based 序号>`，在多实例 `instances` 配置下只运行指定实例（对 `--now`、`--window-once` 与定时模式生效）。
 - 无痕执行：新增 `--no-record`，不写当日成功标记、不标记时间段完成（不因当日标记跳过），便于重复执行或同一时间段分实例执行。
 - 多模拟器并行：`config.json` 新增 `instances` 数组（`name` / `adb_serial` / `mumu_index`），≥2 项时 `run.py --now` 为每个实例启动独立子进程并行执行同一任务；按实例分离日志与当日标记，退出码聚合（全 0→0；任一 3→3；否则任一 2→2；否则 1）。
+- 按模拟器分配时间段与每日次数：`run_windows[].instances` 可指定每个时间段只跑哪些模拟器（不写则全部）；`instances[].max_runs` 支持每台模拟器单独的每日上限；常驻 `run.py` 与 `--window-once` 均按分配执行，可让不同虚拟机跑不同时间段、不同次数。
 - 模拟器冷启动改为轮询 `sys.boot_completed`（`emulator_boot_timeout_seconds`，默认 300 秒）；启动超时后自动重启实例一次再重试（`emulator_restart_on_fail`，默认开启）。
 - 开跑 4/12 分钟抽检增加进度合理性校验（距离/时间/配速自洽），异常时发送 `progress_anomaly` 告警（不中断流程）。
 - 当日成功标记 `logs/.last_success`：当天已成功跑过则跳过，避免重复提交；新增 `--force` 忽略该标记。

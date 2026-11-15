@@ -73,12 +73,21 @@ def window_key(bounds: tuple[tuple[int, int], tuple[int, int]]) -> str:
 
 def all_windows(cfg: dict) -> list[tuple[tuple[int, int], tuple[int, int]]]:
     """返回 run_windows 配置（按开始时间排序、校验不重叠）；未配置返回空列表。"""
+    return [spec["bounds"] for spec in window_specs(cfg)]
+
+
+def window_specs(cfg: dict) -> list[dict]:
+    """解析 run_windows 为 [{index, bounds, instances}]（按开始时间排序）。
+
+    instances 为可选实例名列表：为空/None 表示该时间段所有实例都跑；
+    指定后只有列出的实例在该时间段执行，从而可为每台模拟器分配不同时间段/次数。
+    """
     raw = cfg.get("run_windows")
     if not raw:
         return []
     if not isinstance(raw, list):
         raise ValueError("run_windows 必须是数组，如 [{\"start\":\"07:00\",\"end\":\"08:00\"}]")
-    bounds: list[tuple[tuple[int, int], tuple[int, int]]] = []
+    specs: list[dict] = []
     for i, win in enumerate(raw):
         if not isinstance(win, dict):
             raise ValueError(f"run_windows[{i}] 必须是对象")
@@ -86,13 +95,35 @@ def all_windows(cfg: dict) -> list[tuple[tuple[int, int], tuple[int, int]]]:
         end = parse_hhmm(win.get("end", ""))
         if start >= end:
             raise ValueError(f"run_windows[{i}].start 必须早于 end")
-        bounds.append((start, end))
-    bounds.sort(key=lambda b: b[0])
-    for (s1, e1), (s2, e2) in zip(bounds, bounds[1:]):
-        if s2 < e1:
+        names = win.get("instances")
+        if names is not None:
+            if not isinstance(names, list) or not names:
+                raise ValueError(f"run_windows[{i}].instances 必须是非空数组")
+            cleaned = []
+            for name in names:
+                text = str(name).strip()
+                if not text:
+                    raise ValueError(f"run_windows[{i}].instances 含空实例名")
+                if text in cleaned:
+                    raise ValueError(f"run_windows[{i}].instances 重复：{text}")
+                cleaned.append(text)
+            names = cleaned
+        specs.append({"index": i, "bounds": (start, end), "instances": names})
+    specs.sort(key=lambda s: s["bounds"][0])
+    for prev, cur in zip(specs, specs[1:]):
+        if cur["bounds"][0] < prev["bounds"][1]:
             raise ValueError("run_windows 时间段不能重叠：" +
-                             f"{window_key((s1, e1))} 与 {window_key((s2, e2))}")
-    return bounds
+                             f"{window_key(prev['bounds'])} 与 {window_key(cur['bounds'])}")
+    return specs
+
+
+def window_instances(cfg: dict,
+                     bounds: tuple[tuple[int, int], tuple[int, int]]) -> list[str] | None:
+    """返回该时间段绑定的实例名列表；None 表示所有实例。"""
+    for spec in window_specs(cfg):
+        if spec["bounds"] == bounds:
+            return spec["instances"]
+    return None
 
 
 def load_windows_state(log_dir: Path, day: date) -> dict[str, dict]:
