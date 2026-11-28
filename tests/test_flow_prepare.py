@@ -107,7 +107,7 @@ def test_prepare_run_retries_after_stop_state(monkeypatch):
     monkeypatch.setattr(flow.time, "sleep", lambda s: None)
 
     ctl = FakeController()
-    ok = flow.prepare_run_simulation(object(), ctl, {"route_text": "标准"},
+    ok = flow.prepare_run_simulation(object(), ctl, {"route_text": "标准", "run_cold_start": False},
                                      logging.getLogger("t"), "r")
     assert ok is True
     assert posts.count("RunPrepare") == 2
@@ -121,7 +121,7 @@ def test_prepare_run_no_extra_stop_probe_when_ready(monkeypatch):
     monkeypatch.setattr(flow, "save_shot", lambda *a, **k: None)
 
     ctl = FakeController()
-    ok = flow.prepare_run_simulation(object(), ctl, {"route_text": "标准"},
+    ok = flow.prepare_run_simulation(object(), ctl, {"route_text": "标准", "run_cold_start": False},
                                      logging.getLogger("t"), "r")
     assert ok is True
     assert probes == []  # 成功时不再做停止状态 OCR（由 pipeline 处理）

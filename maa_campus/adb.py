@@ -109,6 +109,33 @@ class Adb:
             raise AdbError("screencap 输出中没有 PNG 数据")
         return raw[idx:]
 
+    # ---------------------------------------------------------------- 界面层级
+    def _shell_safe(self, cmd: str, timeout: int = 30) -> str:
+        """执行 shell 命令，忽略返回码（部分设备命令写出结果后仍以非 0 退出）。"""
+        try:
+            return self.shell(cmd, timeout=timeout)
+        except AdbError:
+            return ""
+
+    def uiautomator_dump(self, timeout: int = 30) -> str:
+        """导出当前界面的 uiautomator 层级 XML（取控件 bounds 精确点击用）。
+
+        OCR 只能给出文字识别框，紧邻的说明文字容易误点；uiautomator 能拿到控件
+        真实 bounds。注意 MuMu/Android 15 上 `uiautomator dump` 常见「文件已写出、
+        进程却以 139(SIGSEGV) 退出」，所以这里不看返回码、只认 cat 出来的 XML。
+        失败时再用 `--compressed` 试一次；返回空字符串表示不可用。
+        """
+        remote = "/sdcard/maa_campus_ui.xml"
+        for extra in ("", "--compressed"):
+            cmd = f"uiautomator dump {extra} {remote}" if extra else f"uiautomator dump {remote}"
+            self._shell_safe(f"rm -f {remote}", timeout=10)
+            self._shell_safe(cmd, timeout=timeout)
+            out = self._shell_safe(f"cat {remote}", timeout=timeout)
+            self._shell_safe(f"rm -f {remote}", timeout=10)
+            if "<hierarchy" in out:
+                return out
+        return ""
+
     def tap(self, display: int, x: int, y: int) -> None:
         self.shell(f"input -d {display} tap {int(x)} {int(y)}", timeout=20)
 

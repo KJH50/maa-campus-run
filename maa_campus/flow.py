@@ -18,6 +18,7 @@ import time
 from datetime import date
 from pathlib import Path
 
+from . import ui_nodes
 from .alerts import send_alert
 from .distance import read_stats
 from .emulator import ensure_emulator, make_adb, shutdown_emulator
@@ -59,6 +60,46 @@ CAMPUS_LOGGED_OUT_MARKERS = [
     "欢迎登录", "进入统一身份认证", "请先登录", "请登录",
     "手机号登录", "学号登录", "账号登录", "登录/注册",
 ]
+
+# 准备阶段的遮罩弹窗：会盖住登录页/首页，导致登录判定与 OCR 状态机全部失准，
+# 因此必须在登录判定之前先清理掉（只点「稍后/取消/关闭」这类安全按钮）。
+CAMPUS_MASK_HINTS = [
+    ("更新提示", ["发现新版本", "版本更新", "立即更新", "新版已发布", "升级提示"]),
+    ("待上传记录", ["待上传记录", "待上传", "上传记录", "有\\s*\\d+\\s*条"]),
+    ("继续征程", ["继续征程"]),
+]
+CAMPUS_MASK_CLOSE_BUTTONS = [
+    "^稍后更新$", "^稍后上传$", "^稍后$", "^以后再说$", "^暂不更新$", "^暂不升级$",
+    "^暂不$", "^取消$", "^关闭$", "^跳过$", "^我知道了$", "^知道了$", "^下次再说$",
+]
+
+# RunSimulation 状态文案（取自 app v0.17.5 的界面字符串）：
+# 开跑前必须确认「设备已连接 / 可计步」，开跑后每 2 分钟巡检是否出现致命异常。
+RUN_READY_MARKERS = [
+    "^设备已连接$", "设备已连接",
+    "可计步", "计步已启动", "计步后端正常",
+    "已就绪，可以开始跑步", "^准备就绪$", "运动代理已就绪",
+]
+RUN_BLOCKED_MARKERS = [
+    "设备未连接", "请先启用 RUN 模块", "请检查 KernelSU Root 授权",
+    "请在 KernelSU 授予", "后台未就绪", "计步未能启动", "运动代理未就绪",
+]
+RUN_ANOMALY_MARKERS = [
+    "运行异常",
+    "计步后端已停止",
+    "已停止全部模拟",
+    "数据与计步未能同步",
+    "计步暂停或继续未获确认",
+    "步数保存异常",
+]
+# 冷启动后可能弹出的草稿/提示框（点安全按钮关掉，不影响后续「标准」路线准备）
+RUN_DIALOG_HINTS = ["载入后台草稿", "载入草稿"]
+RUN_DIALOG_CLOSE_BUTTONS = ["^取消$", "^不载入$", "^否$", "^关闭$", "^跳过$"]
+
+# 结束跑步：「结束」→「确定结束」的控件文案与确认框特征
+FINISH_END_PATTERNS = ["^结束$", "^结束跑步$", "^点击结束$", "^点击结束跑步$"]
+FINISH_CONFIRM_PATTERNS = ["^确定结束$", "^确认结束$", "^确定$"]
+FINISH_DIALOG_MARKERS = ["确定结束本次跑步吗", "确定结束本次跑步", "^继续跑步$", "^确定结束$"]
 
 
 def _instance_env_suffix(cfg: dict) -> str:
@@ -327,6 +368,54 @@ def _campus_login_state(tasker, timeout: float = 10.0) -> str:
     return "unknown"
 
 
+def dismiss_campus_masks(tasker, controller, cfg: dict, logger: logging.Logger,
+                         rounds: int = 4) -> bool:
+    """准备阶段先关掉「待上传记录 / 继续征程 / 更新」等遮罩弹窗。
+
+    这些弹窗会盖住登录页或首页：此时 OCR 既识别不到登录表单，也识别不到已登录
+    标记，登录判定与后续「首页 → 继续征程」状态机都会失准。因此必须在登录判定
+    之前清理，并且只用「稍后 / 取消 / 关闭」等安全按钮，绝不点「立即更新 / 立即上传」。
+
+    返回是否处理过弹窗（没弹窗时为 False，不产生额外等待）。
+    """
+    if not cfg.get("campus_mask_dismiss", True):
+        return False
+    handled = False
+    for rnd in range(1, max(1, int(rounds)) + 1):
+        texts = ocr_texts(tasker)
+        if not texts:
+            if rnd == 1:
+                logger.info("准备阶段：未识别到界面文字，跳过遮罩弹窗清理")
+            return handled
+        kinds = [name for name, patterns in CAMPUS_MASK_HINTS if _texts_match(texts, patterns)]
+        if not kinds:
+            if handled:
+                logger.info("准备阶段：遮罩弹窗已清理")
+            return handled
+        logger.info("准备阶段：检测到遮罩弹窗（%s），尝试关闭（第 %s 轮）", "、".join(kinds), rnd)
+        acted = False
+        for kind in kinds:
+            if kind == "继续征程":
+                # 「继续征程」本身是进入校园跑页的入口，点它等于关掉遮罩并继续前进
+                acted = ocr_tap(tasker, ["^继续征程$"]) or acted
+            else:
+                acted = ocr_tap(tasker, CAMPUS_MASK_CLOSE_BUTTONS) or acted
+            if acted:
+                break
+        if not acted:
+            # 找不到安全按钮时只按一次返回键，随后由调用方重新打开 App 兜底
+            logger.warning("准备阶段：遮罩弹窗未找到安全关闭按钮，按返回键尝试关闭")
+            try:
+                controller.click_key(4)
+            except Exception as e:  # noqa: BLE001
+                logger.warning("准备阶段：按返回键失败（%s）", e)
+        handled = True
+        time.sleep(1.8)
+    if handled:
+        logger.info("准备阶段：遮罩弹窗清理结束")
+    return handled
+
+
 def ensure_campus_login(tasker, controller, cfg: dict, logger: logging.Logger,
                         start_app: bool = False, refresh: bool = False) -> bool:
     """登录检测 + 登录流程：确认健行校园已登录，未登录则自动登录。
@@ -342,6 +431,8 @@ def ensure_campus_login(tasker, controller, cfg: dict, logger: logging.Logger,
         controller.focus_package = cfg["campus"]["package"]
         controller.start_app(cfg["campus"]["activity"])
         time.sleep(2.0)
+        # P0：先关遮罩弹窗（待上传记录/继续征程/更新），再做登录判定
+        dismiss_campus_masks(tasker, controller, cfg, logger)
     state = _campus_login_state(tasker)
     if state == "logged_in":
         logger.info("登录检测：健行校园已登录")
@@ -654,6 +745,128 @@ STOP_STATE_MARKERS = ["请先停止独立路线播放", "独立路线播放", "�
 RUN_BUTTON_MARKERS = ["^开始跑步$", "^开始$", "^点击跑步$"]
 
 
+# ---------------------------------------------------------- RunSimulation 就绪/巡检
+def _dismiss_run_dialogs(tasker, logger: logging.Logger) -> bool:
+    """冷启动后关掉 RunSimulation 的草稿/提示弹窗（只点安全按钮）。"""
+    if not ocr_probe(tasker, RUN_DIALOG_HINTS):
+        return False
+    logger.info("RunSimulation 弹窗：%s → 关闭", "、".join(RUN_DIALOG_HINTS))
+    ok = ocr_tap(tasker, RUN_DIALOG_CLOSE_BUTTONS)
+    time.sleep(1.2)
+    return ok
+
+
+def run_simulation_ready(tasker, logger: logging.Logger) -> tuple[bool, str]:
+    """判断 RunSimulation 是否已经「设备已连接 / 可计步」。
+
+    返回 (是否就绪, 说明)。优先认「设备已连接 / 可计步 / 计步已启动」等状态文案；
+    文案缺失时退化为「有开始跑步按钮且没有未连接/未启用提示」，避免不同版本
+    界面差异把开跑卡死，同时又不会在设备未连接时盲目开跑。
+    """
+    texts = ocr_texts(tasker)
+    ready = _first_text_match(texts, RUN_READY_MARKERS)
+    blocked = _first_text_match(texts, RUN_BLOCKED_MARKERS)
+    if ready:
+        return True, f"就绪标记「{ready}」"
+    if blocked:
+        return False, f"异常标记「{blocked}」"
+    if _texts_match(texts, RUN_BUTTON_MARKERS):
+        return True, "识别到「开始跑步」且无异常提示"
+    return False, "未识别到就绪标记或开始跑步按钮"
+
+
+def cold_start_run_simulation(tasker, controller, cfg: dict, logger: logging.Logger,
+                              run_pkg: str) -> bool:
+    """P0：force-stop 后冷启动 RunSimulation，并确认「设备已连接 / 可计步」。
+
+    冷启动能清掉上一轮残留的播放/测试状态与异常提示；就绪校验则避免在设备未连接、
+    计步后端没起来的情况下开跑（那种情况会白跑一整轮，最后被判无效）。
+    就绪超时后按 run_ready_retries 再冷启动一次。
+    """
+    if not cfg.get("run_cold_start", True):
+        logger.info("已关闭 RunSimulation 冷启动校验（run_cold_start=false）")
+        return True
+    activity = str((cfg.get("run") or {}).get("activity") or "")
+    timeout_s = max(5, int(cfg.get("run_ready_timeout_seconds", 60) or 60))
+    wait_s = max(0.0, float(cfg.get("run_cold_start_wait_seconds", 3) or 0))
+    attempts = 1 + max(0, int(cfg.get("run_ready_retries", 1) or 0))
+    reason = "未开始检测"
+    for attempt in range(1, attempts + 1):
+        try:
+            controller.focus_package = run_pkg
+            controller.stop_app(run_pkg)
+            logger.info("冷启动 RunSimulation（第 %s/%s 次）：已 force-stop，%.0f 秒后重新打开 ...",
+                        attempt, attempts, wait_s)
+        except Exception as e:  # noqa: BLE001
+            logger.warning("force-stop RunSimulation 失败（继续尝试冷启动）：%s", e)
+        time.sleep(wait_s)
+        try:
+            controller.start_app(activity)
+        except Exception as e:  # noqa: BLE001
+            reason = f"打开失败：{e}"
+            logger.warning("冷启动 RunSimulation 失败：%s", e)
+            continue
+        deadline = time.time() + timeout_s
+        while time.time() < deadline:
+            _dismiss_run_dialogs(tasker, logger)
+            ok, reason = run_simulation_ready(tasker, logger)
+            if ok:
+                logger.info("RunSimulation 已就绪（%s），可以开跑", reason)
+                save_shot(controller, "run_ready", logger)
+                return True
+            time.sleep(2.0)
+        logger.warning("RunSimulation 在 %s 秒内未就绪（%s）", timeout_s, reason)
+        save_shot(controller, "run_not_ready", logger)
+        if attempt < attempts:
+            logger.info("重新冷启动 RunSimulation 再校验一次 ...")
+    logger.error("RunSimulation 冷启动后仍未就绪（%s），本次不开跑", reason)
+    return False
+
+
+def patrol_run_simulation(tasker, controller, cfg: dict, logger: logging.Logger) -> str | None:
+    """巡检 RunSimulation 是否出现「运行异常 / 计步后端已停止」等致命提示。
+
+    开跑后每 2 分钟调用一次：只做 OCR 探测、不点击；命中后默认 3 秒复核一次，
+    避免瞬时提示（Toast）误判。返回命中的文案，正常时返回 None。
+    """
+    run_pkg = cfg["run"]["package"]
+    campus_pkg = cfg["campus"]["package"]
+    prev_focus = getattr(controller, "focus_package", "") or campus_pkg
+    confirm_s = max(0.0, float(cfg.get("run_patrol_confirm_seconds", 3) or 0))
+    try:
+        controller.focus_package = run_pkg
+        hit = _first_text_match(ocr_texts(tasker), RUN_ANOMALY_MARKERS)
+        if not hit:
+            return None
+        logger.warning("巡检：RunSimulation 出现「%s」，%.0f 秒后复核 ...", hit, confirm_s)
+        time.sleep(confirm_s)
+        hit2 = _first_text_match(ocr_texts(tasker), RUN_ANOMALY_MARKERS)
+        if not hit2:
+            logger.info("巡检：复核未再出现异常（疑似瞬时提示），继续本次跑步")
+            return None
+        return hit2
+    except Exception as e:  # noqa: BLE001
+        logger.warning("巡检 RunSimulation 异常（已忽略）：%s", e)
+        return None
+    finally:
+        controller.focus_package = prev_focus
+
+
+def abort_run_abnormal(cfg: dict, controller, tasker, logger: logging.Logger,
+                       reason: str, dist=None) -> int:
+    """P0：计步异常时立即中止本次跑步并标记无效（不再拖到 20 分钟上限）。"""
+    dist_txt = f"，当时距离 {dist:.2f} km" if dist is not None else ""
+    logger.error("RunSimulation 计步异常「%s」%s：立即中止本次并标记无效，不再等待达标/上限",
+                 reason, dist_txt)
+    shot = save_shot(controller, "run_abnormal", logger)
+    send_alert(cfg, logger, "progress_anomaly", "校园跑值守：计步后端异常，已中止",
+               f"RunSimulation 提示「{reason}」{dist_txt}。本次记录已标记无效（未等 20 分钟上限），"
+               "请检查计步后端/KernelSU 模块后重跑。", shot)
+    cleanup_apps(tasker, controller, cfg, logger, "RunSimulation 运行异常")
+    return 2
+
+
+
 def _stop_finished_playback(tasker, logger: logging.Logger) -> bool:
     """检测「已完成 / 独立路线播放」状态并点击停止恢复；返回是否执行过清理。"""
     if not ocr_probe(tasker, STOP_STATE_MARKERS):
@@ -673,6 +886,9 @@ def prepare_run_simulation(tasker, controller, cfg: dict, logger: logging.Logger
     route = (cfg.get("route_text") or "标准").strip()
     logger.info("准备 RunSimulation（路线：%s）...", route)
     controller.focus_package = run_pkg
+    # P0：先 force-stop 冷启动，确认「设备已连接/可计步」后才准备路线
+    if not cold_start_run_simulation(tasker, controller, cfg, logger, run_pkg):
+        return False
     override = {
         "CheckStandard": {"expected": [f"^{route}$"]},
         "CheckStandardAgain": {"expected": [f"^{route}$"]},
@@ -703,11 +919,16 @@ def prepare_campus(tasker, controller, cfg: dict, logger: logging.Logger, campus
     controller.focus_package = campus_pkg
     controller.start_app(cfg["campus"]["activity"])
     time.sleep(2.0)
+    # P0：先关遮罩弹窗（待上传记录/继续征程/更新），再做登录判定与页面状态机
+    dismiss_campus_masks(tasker, controller, cfg, logger)
     _remember_run_count(tasker, cfg, logger)
     if not ensure_campus_login(tasker, controller, cfg, logger, refresh=True):
         return False
     start_markers = CAMPUS_IDLE_MARKERS + CAMPUS_RUNNING_MARKERS
     for attempt in range(1, 10):
+        if attempt in (4, 7):
+            # 重开 App 后可能再次弹出遮罩，重新清理一次
+            dismiss_campus_masks(tasker, controller, cfg, logger, rounds=2)
         if ocr_probe(tasker, ["放弃这条本地记录", "放弃"]):
             logger.info("发现未正常结束的本地记录，点击「放弃」")
             ocr_tap(tasker, ["放弃这条本地记录", "放弃"])
@@ -906,6 +1127,231 @@ def randomized_target(cfg: dict, logger: logging.Logger) -> float:
     logger.info("本次结束距离：%.2f km（整圈闭合点 %.3f km；%s；距离区间 %.2f~%.2f km%s）",
                 target, close, note, base, hi, used_txt)
     return target
+
+
+# ------------------------------------------------- 控件级精确点击（uiautomator）
+def _ui_dump_nodes(controller, logger: logging.Logger, cfg: dict | None = None) -> list:
+    """取当前界面的 uiautomator 节点；控制器/dump 不可用时返回空列表。"""
+    adb = getattr(controller, "adb", None)
+    dump = getattr(adb, "uiautomator_dump", None)
+    if dump is None:
+        if cfg is not None:
+            cfg["_ui_tap_unavailable"] = True  # 控制器本身不支持，后续不再反复尝试
+        logger.warning("当前控制器不支持 uiautomator dump，改用 OCR 点击")
+        return []
+    try:
+        xml_text = dump()
+    except Exception as e:  # noqa: BLE001
+        logger.warning("uiautomator dump 失败（%s），改用 OCR 点击", e)
+        return []
+    nodes = ui_nodes.parse_dump(xml_text)
+    if not nodes:
+        logger.warning("uiautomator dump 无有效节点，改用 OCR 点击")
+    return nodes
+
+
+def _target_nodes(controller, logger: logging.Logger, cfg: dict,
+                  package: str | None) -> list:
+    """取一次 uiautomator 节点（并校验包名），供同一次点击的多个候选共用。"""
+    if cfg.get("_ui_tap_unavailable"):
+        return []
+    nodes = _ui_dump_nodes(controller, logger, cfg)
+    if not nodes:
+        return []
+    if package and not ui_nodes.has_package(nodes, package):
+        found = "、".join(sorted(ui_nodes.packages(nodes))) or "未知"
+        logger.warning("uiautomator 层级不是目标 App（当前：%s），跳过控件 bounds", found)
+        return []
+    return nodes
+
+
+def _wait_probe(tasker, patterns: list[str], seconds: float, interval: float = 1.0) -> bool:
+    """在 seconds 秒内轮询 OCR 是否命中（命中即返回 True）。"""
+    deadline = time.time() + max(0.0, seconds)
+    while True:
+        if ocr_probe(tasker, patterns):
+            return True
+        if time.time() >= deadline:
+            return False
+        time.sleep(interval)
+
+
+def _ocr_device_point(tasker, controller, patterns: list[str],
+                      logger: logging.Logger) -> tuple[int, int, tuple[int, int, int, int]] | None:
+    """OCR 命中文字的设备坐标中心（附设备像素下的文字框）。
+
+    Maa OCR 的坐标是 720x1280 模型空间，需要按当前截图宽高换算回设备像素；
+    返回 None 表示没命中或拿不到截图。
+    """
+    try:
+        from .page_observer import scan_ocr
+
+        items = scan_ocr(tasker)
+    except Exception as e:  # noqa: BLE001
+        logger.warning("精确点击：OCR 扫描失败（%s）", e)
+        return None
+    hit = None
+    for item in items:
+        text = (item.text or "").strip()
+        if not text:
+            continue
+        for pattern in patterns:
+            try:
+                if re.search(pattern, text):
+                    hit = item
+                    break
+            except re.error:
+                continue
+        if hit is not None:
+            break
+    if hit is None or not hit.box:
+        return None
+    try:
+        img = controller.screencap()
+        height, width = img.shape[:2]
+    except Exception as e:  # noqa: BLE001
+        logger.warning("精确点击：截图失败（%s）", e)
+        return None
+    sx, sy = width / 720.0, height / 1280.0
+    x = int((hit.box[0] + hit.box[2] / 2) * sx)
+    y = int((hit.box[1] + hit.box[3] / 2) * sy)
+    box = (int(hit.box[0] * sx), int(hit.box[1] * sy),
+           int(hit.box[2] * sx), int(hit.box[3] * sy))
+    x = min(max(0, x), max(0, width - 1))
+    y = min(max(0, y), max(0, height - 1))
+    logger.info("精确点击：OCR 命中「%s」文字框=%s → 设备坐标 (%s,%s)", hit.text, list(box), x, y)
+    return x, y, box
+
+
+def _tap_candidates(tasker, controller, cfg: dict, logger: logging.Logger, patterns: list[str], *,
+                    package: str | None) -> list[tuple[int, int, str]]:
+    """候选点击点：uiautomator 控件 bounds 优先，其次 OCR 文字框中心。"""
+    points: list[tuple[int, int, str]] = []
+
+    def add(x: int, y: int, source: str) -> None:
+        if all((x, y) != (px, py) for px, py, _ in points):
+            points.append((x, y, source))
+
+    nodes = _target_nodes(controller, logger, cfg, package)
+    if nodes:
+        node = ui_nodes.find_node(nodes, patterns, exact=True, package=package)
+        if node is not None and node.visible:
+            x, y = node.center()
+            add(x, y, f"uiautomator 控件「{node.label}」bounds={list(node.bounds)}")
+
+    ocr = _ocr_device_point(tasker, controller, patterns, logger)
+    if ocr is not None:
+        x, y, box = ocr
+        if nodes:
+            container = ui_nodes.find_clickable_at(nodes, x, y, package=package)
+            if container is not None:
+                cx, cy = container.center()
+                add(cx, cy, f"uiautomator 容器 bounds={list(container.bounds)}（OCR 框 {list(box)}）")
+        add(x, y, f"OCR 文字框中心（文字框 {list(box)}）")
+    return points
+
+
+def tap_ui_text(tasker, controller, cfg: dict, logger: logging.Logger, patterns: list[str], *,
+                label: str, verify: list[str] | None = None, verify_gone: list[str] | None = None,
+                package: str | None = None, retries: int | None = None,
+                wait_seconds: float | None = None) -> bool:
+    """取控件 bounds 精确点击，失败重试（默认 2 次、每次等待 5 秒）。
+
+    取点优先级：
+    1. uiautomator 里能按文案找到且 bounds 有效 → 点控件中心；
+    2. 否则用 OCR 命中文字的设备坐标，并尝试对齐到包含它的最小可点击控件中心；
+    3. 再不行就点 OCR 文字框中心（Compose 页面常有控件 bounds 为 [0,0][0,0] 的情况）。
+    `verify`：点击后应出现的文案；`verify_gone`：点击后应消失的文案；判据超时视为本次失败。
+    """
+    retries = int(cfg.get("finish_ui_retries", 2) if retries is None else retries)
+    wait_seconds = float(cfg.get("finish_ui_wait_seconds", 5) if wait_seconds is None else wait_seconds)
+    verify_seconds = float(cfg.get("finish_ui_verify_seconds", 8) or 8)
+    attempts = 1 + max(0, retries)
+    for attempt in range(1, attempts + 1):
+        candidates = _tap_candidates(tasker, controller, cfg, logger, patterns, package=package)
+        if not candidates:
+            logger.warning("%s：未找到可点击目标 %s（第 %s/%s 次）", label, patterns, attempt, attempts)
+        else:
+            x, y, source = candidates[min(attempt - 1, len(candidates) - 1)]
+            logger.info("%s：%s → 精确点击 (%s,%s)（第 %s/%s 次）",
+                        label, source, x, y, attempt, attempts)
+            try:
+                controller.click(x, y)
+            except Exception as e:  # noqa: BLE001
+                logger.warning("%s：点击 (%s,%s) 失败（%s）", label, x, y, e)
+            else:
+                if verify is None and verify_gone is None:
+                    return True
+                if _verify_after_tap(tasker, verify, verify_gone, verify_seconds):
+                    logger.info("%s：点击已生效", label)
+                    return True
+                logger.warning("%s：点击后界面未按预期变化，准备重试", label)
+        if attempt < attempts:
+            logger.info("%s：%.1f 秒后重试（第 %s/%s 次）", label, wait_seconds, attempt, attempts)
+            time.sleep(wait_seconds)
+    logger.warning("%s：精确点击重试 %s 次后仍未成功", label, retries)
+    return False
+
+
+def _verify_after_tap(tasker, verify: list[str] | None, verify_gone: list[str] | None,
+                      seconds: float) -> bool:
+    """点击后的判据：出现 verify 或 消失 verify_gone；超时返回 False。"""
+    deadline = time.time() + max(0.0, seconds)
+    while True:
+        if verify and ocr_probe(tasker, verify):
+            return True
+        if verify_gone and not ocr_probe(tasker, verify_gone):
+            return True
+        if time.time() >= deadline:
+            return False
+        time.sleep(1.5)
+
+
+def _wait_settle(tasker, seconds: float, logger: logging.Logger) -> bool:
+    """等待结算/上传完成提示出现。"""
+    deadline = time.time() + max(1.0, seconds)
+    while time.time() < deadline:
+        if ocr_probe(tasker, SETTLE_MARKERS):
+            logger.info("已识别到结算/上传完成提示")
+            return True
+        time.sleep(3.0)
+    return ocr_probe(tasker, SETTLE_MARKERS)
+
+
+def _finish_via_uiautomator(tasker, controller, cfg: dict, logger: logging.Logger) -> bool:
+    """「结束」→「确定结束」：uiautomator 精确点击；确认框已弹出时跳过第一步。"""
+    campus_pkg = cfg["campus"]["package"]
+    if ocr_probe(tasker, FINISH_DIALOG_MARKERS):
+        logger.info("结束：确认框已弹出，直接点「确定结束」")
+    elif not tap_ui_text(tasker, controller, cfg, logger, FINISH_END_PATTERNS, label="结束",
+                         verify=FINISH_DIALOG_MARKERS, package=campus_pkg):
+        return False
+    return tap_ui_text(tasker, controller, cfg, logger, FINISH_CONFIRM_PATTERNS, label="确定结束",
+                       verify=SETTLE_MARKERS, verify_gone=FINISH_DIALOG_MARKERS, package=campus_pkg)
+
+
+def finish_campus_run(tasker, controller, cfg: dict, logger: logging.Logger) -> bool:
+    """结束跑步：「结束」→「确定结束」→ 等待结算/上传。
+
+    P0：优先用 uiautomator 的控件 bounds 精确点击（失败重试 2 次、每次等待 5 秒），
+    避免 OCR 命中旁边的说明文字；精确点击不可用时退化为原有 OCR/流水线点击，
+    保证旧版本界面或 dump 不可用时仍能结束。
+    """
+    campus_pkg = cfg["campus"]["package"]
+    controller.focus_package = campus_pkg
+    settle_s = max(5.0, float(cfg.get("finish_settle_timeout_seconds", 45) or 45))
+    if ocr_probe(tasker, SETTLE_MARKERS):
+        logger.info("结束：当前已在结算/上传完成页面")
+        return True
+    if cfg.get("finish_ui_tap", True):
+        if _finish_via_uiautomator(tasker, controller, cfg, logger):
+            return _wait_settle(tasker, settle_s, logger)
+        logger.warning("结束：uiautomator 精确点击未完成，退化为 OCR/流水线点击 ...")
+        save_shot(controller, "finish_ui_fallback", logger)
+    job = post_and_wait(tasker, "CampusRunFinish")
+    if job.succeeded:
+        return True
+    return _wait_settle(tasker, settle_s, logger)
 
 
 def _verify_run_button_after_cleanup(tasker, controller, cfg: dict,
@@ -1107,7 +1553,8 @@ def _run_flow_impl(cfg: dict, logger: logging.Logger, dry: bool, skip_start: boo
         # 1) 两个 App 都开到最终界面
         if not prepare_run_simulation(tasker, controller, cfg, logger, run_pkg):
             return _fail(cfg, logger, "start_failed", "校园跑值守：准备 RunSimulation 失败",
-                         "未能打开 RunSimulation 或确认标准路线。", 3)
+                         "未能冷启动 RunSimulation、确认「设备已连接/可计步」，"
+                         "或未能确认「标准」路线。", 3)
         if not prepare_campus(tasker, controller, cfg, logger, campus_pkg):
             if cfg.pop("_campus_login_required", False):
                 return _fail(cfg, logger, "start_failed", "校园跑值守：健行校园未登录",
@@ -1168,6 +1615,12 @@ def _run_flow_impl(cfg: dict, logger: logging.Logger, dry: bool, skip_start: boo
                 time.sleep(60)
                 logger.info("已等待 %s/%s 分钟", i + 1, wait_min)
                 minute = i + 1
+                # P0：每 2 分钟巡检 RunSimulation 是否「运行异常 / 计步后端已停止」，
+                # 命中就立即中止并标记无效，不拖到 20 分钟上限或等到结算失败
+                if minute % 2 == 0:
+                    abnormal = patrol_run_simulation(tasker, controller, cfg, logger)
+                    if abnormal:
+                        return abort_run_abnormal(cfg, controller, tasker, logger, abnormal)
                 # 开跑 2/4 分钟抽读距离，尽早发现「跑了但没记录」；4/12 分钟做进度合理性校验
                 if minute in (2, 4, 12):
                     controller.focus_package = campus_pkg
@@ -1213,7 +1666,15 @@ def _run_flow_impl(cfg: dict, logger: logging.Logger, dry: bool, skip_start: boo
     plateau = False
     last_dist = None
     still_count = 0
+    # P0：轮询阶段同样每 run_patrol_seconds（默认 120 秒）巡检一次计步后端
+    patrol_every = max(30, int(cfg.get("run_patrol_seconds", 120) or 120))
+    next_patrol = time.time() + patrol_every
     while time.time() < deadline:
+        if time.time() >= next_patrol:
+            next_patrol = time.time() + patrol_every
+            abnormal = patrol_run_simulation(tasker, controller, cfg, logger)
+            if abnormal:
+                return abort_run_abnormal(cfg, controller, tasker, logger, abnormal, dist)
         dist, pace, elapsed = read_stats(tasker, cfg)
         now = time.time()
         if pace is not None:
@@ -1265,8 +1726,7 @@ def _run_flow_impl(cfg: dict, logger: logging.Logger, dry: bool, skip_start: boo
     # 5) 结束跑步并等待结算（失败先确认是否已结算，否则重试一次）
     logger.info("结束跑步并等待结算 ...")
     controller.focus_package = campus_pkg
-    job = post_and_wait(tasker, "CampusRunFinish")
-    settled = job.succeeded
+    settled = finish_campus_run(tasker, controller, cfg, logger)
     if not settled and ocr_probe(tasker, SETTLE_MARKERS):
         settled = True
         logger.info("结束流程返回失败，但已检测到结算页面，按成功处理")
@@ -1274,8 +1734,7 @@ def _run_flow_impl(cfg: dict, logger: logging.Logger, dry: bool, skip_start: boo
         logger.warning("结束跑步首次失败，3 秒后重试一次 ...")
         time.sleep(3)
         save_shot(controller, "finish_retry", logger)
-        job = post_and_wait(tasker, "CampusRunFinish")
-        settled = job.succeeded or ocr_probe(tasker, SETTLE_MARKERS)
+        settled = finish_campus_run(tasker, controller, cfg, logger) or ocr_probe(tasker, SETTLE_MARKERS)
     finish_shot = save_shot(controller, "finish", logger)
     if not settled:
         logger.error("结束跑步失败（已重试一次）")

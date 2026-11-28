@@ -29,6 +29,18 @@
 | `check_after_minutes` | int | 否 | 开跑后先等待多久再检查（默认 12 分钟） |
 | `campus_start_timeout_seconds` | int | 否 | 点校园跑「开始」后等待真正进入跑步态的上限（默认 `90` 秒；期间检测「加载中」并继续等待，空闲时最多重试点击 3 次） |
 | `max_run_minutes` | int | 否 | 跑步总时间上限（默认 20 分钟，超过强制结束） |
+| `run_cold_start` | bool | 否 | 开跑前先 force-stop 再冷启动 RunSimulation，并确认「设备已连接/可计步」后才继续（默认 `true`） |
+| `run_cold_start_wait_seconds` | int | 否 | force-stop 后等待多少秒再重新打开（默认 `3`，给系统清理进程的时间） |
+| `run_ready_timeout_seconds` | int | 否 | 冷启动后就绪校验上限（默认 `60` 秒） |
+| `run_ready_retries` | int | 否 | 未等到就绪时再冷启动重试的次数（默认 `1`） |
+| `run_patrol_seconds` | int | 否 | 开跑后巡检 RunSimulation「运行异常/计步后端已停止」的间隔（默认 `120` 秒；等待阶段固定每 2 分钟巡检一次） |
+| `run_patrol_confirm_seconds` | int | 否 | 巡检命中后复核等待（默认 `3` 秒，避免瞬时 Toast 误判） |
+| `campus_mask_dismiss` | bool | 否 | 准备阶段先关闭「待上传记录/继续征程/更新」等遮罩弹窗，再做登录判定（默认 `true`） |
+| `finish_ui_tap` | bool | 否 | 「结束/确定结束」改用 uiautomator 控件 bounds 精确点击（默认 `true`；不可用时自动退回 OCR/流水线） |
+| `finish_ui_retries` | int | 否 | 精确点击失败重试次数（默认 `2`） |
+| `finish_ui_wait_seconds` | int | 否 | 每次重试前的等待（默认 `5` 秒） |
+| `finish_ui_verify_seconds` | int | 否 | 点击后判定界面变化的上限（默认 `8` 秒） |
+| `finish_settle_timeout_seconds` | int | 否 | 点「确定结束」后等待结算/上传提示的上限（默认 `45` 秒） |
 | `max_wait_minutes` / `poll_seconds` | int | 否 | 轮询等待上限与 OCR 间隔（默认 120 分钟 / 8 秒） |
 | `distance_regex` | string | 否 | 距离数字 OCR 匹配正则（默认 `^\d+\.\d{2}$`） |
 | `route_text` | string | 否 | RunSimulation 路线名（默认「标准」） |

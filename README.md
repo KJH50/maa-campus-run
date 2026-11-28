@@ -42,9 +42,9 @@
 
 ## 正确流程（用户确认）
 
-1. **登录检测**：流程开始时先打开健行校园并识别登录状态；未登录则进入统一身份认证自动登录流程（支持每台模拟器独立账号），登录失败以退出码 3 结束，不会继续点开始；
+1. **登录检测**：流程开始时先打开健行校园，**先关掉遮罩弹窗**（待上传记录 / 继续征程 / 更新）再识别登录状态；未登录则进入统一身份认证自动登录流程（支持每台模拟器独立账号），登录失败以退出码 3 结束，不会继续点开始；
 2. 把两个 App 都开到最终界面：
-   - **跑步软件**：准备跑步页，并确认当前路线为「**标准**」（不是才切换）；
+   - **跑步软件**：先 `force-stop` 再**冷启动** RunSimulation，确认「**设备已连接 / 可计步**」后，再准备跑步页并确认当前路线为「**标准**」（不是才切换）；
    - **健行校园**：首页 → 点「**继续征程**」→ 校园跑页（显示「开始」按钮）。
 3. **先**点跑步软件的「**开始跑步**」；
 4. **再**点健行校园的「**开始 / 点击跑步**」；
@@ -52,7 +52,8 @@
    - 总距离 **≥ 2.00 km**；
    - 平均配速在 **3~10 分/公里**（避免异常）；
    - 两个条件同时满足才继续；
-6. 点「**结束**」→ 弹窗「确定结束本次跑步吗」→ 点「**确定结束**」→ 等待结算/上传；
+   - 期间**每 2 分钟巡检** RunSimulation 是否出现「运行异常 / 计步后端已停止」等提示，命中立即中止本次并标记无效（退出码 2），不再拖到 20 分钟上限；
+6. 点「**结束**」→ 弹窗「确定结束本次跑步吗」→ 点「**确定结束**」→ 等待结算/上传（两个按钮优先按 `uiautomator` 控件 bounds 中心点击，控件 bounds 不可用时用 OCR 文字框中心；失败重试 2 次、每次等待 5 秒，仍失败才退回 OCR/流水线）；
 7. 停止跑步软件模拟并关闭两个 App，随后关闭 MuMu 模拟器（可用 `shutdown_emulator` 关闭该行为）。
 
 > ⚠️ 完整流程会**真实开始并结束一次跑步，可能向服务器提交记录**。确认后再运行 `--now`；
@@ -156,6 +157,17 @@ python -m venv .venv
 | `log_dir` / `log_retention_days` | 日志目录；截图与入口日志保留天数（默认 14，<=0 不清理） |
 | `alerts` | 失败告警：`enabled` / `type` / `webhook_url` / `on` |
 
+### P0 稳定性加固（默认开启，一般无需改）
+
+| 字段 | 说明 |
+|---|---|
+| `run_cold_start` / `run_cold_start_wait_seconds` | 开跑前 force-stop 再冷启动 RunSimulation（默认 `true` / 等 3 秒），清掉上一轮残留状态 |
+| `run_ready_timeout_seconds` / `run_ready_retries` | 冷启动后确认「设备已连接/可计步」的上限（默认 `60` 秒）与重试冷启动次数（默认 `1`） |
+| `run_patrol_seconds` / `run_patrol_confirm_seconds` | 开跑后巡检「运行异常/计步后端已停止」的间隔（默认 `120` 秒）与命中后的复核等待（默认 `3` 秒，防 Toast 误判） |
+| `campus_mask_dismiss` | 准备阶段先关「待上传记录/继续征程/更新」等遮罩弹窗，再判登录（默认 `true`，只点「稍后/取消/关闭」） |
+| `finish_ui_tap` / `finish_ui_retries` / `finish_ui_wait_seconds` / `finish_ui_verify_seconds` | 「结束/确定结束」优先用 uiautomator 控件 bounds 中心点击；控件 bounds 为 `[0,0][0,0]`（MuMu/Compose 实测情况）时改用 OCR 文字框中心；失败重试 2 次、每次等 5 秒；点击后判定界面变化的上限 8 秒 |
+| `finish_settle_timeout_seconds` | 点「确定结束」后等待结算/上传提示的上限（默认 `45` 秒） |
+
 ## 使用
 
 ```powershell
@@ -199,7 +211,7 @@ python -m venv .venv
 
 双击 `scripts\一键值守.cmd`：自动完成 单实例检查 → 环境自检（含 MuMu 自动拉起）→ `run.py --now` → 结果判定与摘要。
 
-- 退出码：`0` 成功；`1` 连接/初始化失败或异常；`2` 未达标/等待超时/开跑未记录/强制结束未达标；`3` 开始·结束·关闭失败；`5` 已有实例在运行（防重复提交）
+- 退出码：`0` 成功；`1` 连接/初始化失败或异常；`2` 未达标/等待超时/开跑未记录/强制结束未达标/计步后端异常中止；`3` 开始·结束·关闭失败（含冷启动未就绪）；`5` 已有实例在运行（防重复提交）
 - 入口日志与结果摘要：`logs/oneclick/`（`oneclick_*.log`、`result_*.txt`）
 - 结果只写日志，不弹窗；告警仍按 `config.alerts` 配置（当前未启用）
 - 安全演练仍用命令行：`.venv\Scripts\python.exe run.py --now --dry`（只截图识别，不点击、不上传）
@@ -351,7 +363,7 @@ RRULE:FREQ=DAILY;BYHOUR=6,9,12;BYMINUTE=30
 - 两个模拟器都需预先安装好 RunSimulation/跑步软件 与「健行校园」；没登录也能跑，脚本会自动登录（失败退出码 3）；
 - `adb_serial` 的端口以 `MuMuManager.exe info -v <index>` 输出中的 `adb_port` 为准（各实例端口不同）；
 - 日志按实例分开：`logs/run_YYYYMMDD_<name>.log`；当日成功标记也按实例区分（`.last_success_<name>`）；
-- 退出码汇总：全部成功 `0`；任一 `3`（登录/开始/结束/关闭失败）→ `3`；否则任一 `2`（超时/未达标）→ `2`；否则 `1`；
+- 退出码汇总：全部成功 `0`；任一 `3`（登录/开始/结束/关闭失败）→ `3`；否则任一 `2`（超时/未达标/计步异常中止）→ `2`；否则 `1`；
 - `instances` 为空或只有 1 项时，行为与原来的单实例模式完全一致（`--force`、`--dry`、`--wait-finish` 对每个实例分别生效）。
 - 临时只跑其中一台：加 `--instance mumu-1`（或序号 `1`），其余实例不启动；该参数对 `--now`、`--window-once` 与定时模式均生效。
 
@@ -381,10 +393,10 @@ RRULE:FREQ=DAILY;BYHOUR=6,9,12;BYMINUTE=30
 
 | 节点 | 作用 |
 |---|---|
-| `RunPrepare` | 打开跑步软件；检查路线是否「标准」，不是才切（路线模式 → 路线库 → 标准 → 返回）；停在准备跑步页 |
+| `RunPrepare` | 打开跑步软件；检查路线是否「标准」，不是才切（路线模式 → 路线库 → 标准 → 返回）；停在准备跑步页。开跑前由 `flow.cold_start_run_simulation` 先 force-stop 冷启动并确认「设备已连接/可计步」 |
 | `RunStart` | 点跑步软件的「开始跑步」 |
 | `ReadStats` | OCR 读「总距离(公里)」「平均配速」「总时间」，Python 判断达标 |
-| `CampusRunFinish` | 点「结束」→ 等「确定结束本次跑步吗」→ 点「确定结束」（精确匹配按钮，避免点到说明文字）→ 等待结算/上传文字 |
+| `CampusRunFinish` | 点「结束」→ 等「确定结束本次跑步吗」→ 点「确定结束」（精确匹配按钮，避免点到说明文字）→ 等待结算/上传文字。主流程优先用 `flow.finish_campus_run`（uiautomator 控件 bounds 精确点击），不可用时才回退到本节点 |
 | `CampusRunStop` | 启动跑步软件点「全部停止」，然后关闭两个 App；成功后按 `shutdown_emulator` 关闭 MuMu 模拟器 |
 
 > `CampusBegin` 已移除：校园跑「开始」现由 `flow.start_campus_run` 的 OCR 轮询处理（含加载等待与重试）。
@@ -395,8 +407,8 @@ RRULE:FREQ=DAILY;BYHOUR=6,9,12;BYMINUTE=30
 `assets/interface.json` 为 ProjectInterface v2 的**接口示例**（供外部 UI 参考）：其任务条目已对齐本流水线节点，
 但本项目实际使用内置 CustomController 适配 MuMu 多虚拟屏，通用 UI 直接加载时需自行接入该控制器。
 
-执行证据：`logs/shots/` 按阶段保存（`run_prepared` / `campus_prepared` / `run_started` / `campus_started` / `running_check` / `distance_hit` / `finish` / `stop` / `timeout` / `stuck` / `cleanup`）。
-退出码：`0` 成功；`1` 连接/初始化失败或异常；`2` 等待超时 / 开跑后距离未增长 / 强制结束未达标；`3` 开始/结束/关闭失败；一键入口另有 `5`（已有实例在运行）。
+执行证据：`logs/shots/` 按阶段保存（`run_ready` / `run_not_ready` / `run_prepared` / `campus_prepared` / `run_started` / `campus_started` / `running_check` / `distance_hit` / `run_abnormal` / `finish` / `finish_ui_fallback` / `stop` / `timeout` / `stuck` / `cleanup`）。
+退出码：`0` 成功；`1` 连接/初始化失败或异常；`2` 等待超时 / 开跑后距离未增长 / 强制结束未达标 / 巡检到计步后端异常中止；`3` 开始/结束/关闭失败（含冷启动后就绪校验失败）；一键入口另有 `5`（已有实例在运行）。
 
 ## 测试
 
@@ -423,9 +435,11 @@ python tools\prepare_run.py            # 启动跑步模拟并打开健行校园
 
 1. `--probe 继续征程` 返回「命中」；
 2. `--now --dry` 能读出当前距离/配速，且不点击任何按钮；
-3. 正式跑一次 `--now`：日志出现「准备跑步软件」→「点击跑步软件的开始跑步」→
-   「点击健行校园的开始」→「开跑前置校验通过」→ 多次「当前距离/平均配速」→ 达标后「结束与结算流程已完成」→
+3. 正式跑一次 `--now`：日志出现「冷启动 RunSimulation」→「RunSimulation 已就绪（…）」→「准备跑步软件」→「点击跑步软件的开始跑步」→
+   「点击健行校园的开始」→「开跑前置校验通过」→ 每 2 分钟出现「巡检」相关日志（正常时不打印告警）→ 多次「当前距离/平均配速」→
+   达标后「结束：uiautomator 命中「结束」bounds=…」→「结束：uiautomator 命中「确定结束」bounds=…」→「结束与结算流程已完成」→
    「停止与关闭：完成」→「模拟器关闭：完成」，`logs/shots/` 有对应截图；
+   - 若中途出现「巡检：RunSimulation 出现「运行异常」」，应立即看到「立即中止本次并标记无效」并以退出码 2 结束（不再等 20 分钟）；
 4. `python -m pytest -q` 全部通过（离线，不连模拟器）。
 
 ## 与 MaaEnd 的对应关系（借鉴点）
@@ -479,7 +493,7 @@ python tools\prepare_run.py            # 启动跑步模拟并打开健行校园
 修改 `config.json` 的 `target_distance_km`、`min_pace_minutes`、`max_pace_minutes`；结束距离会在整圈闭合点附近随机，保证大于目标。
 
 **Q：失败时怎么看原因？**
-按退出码：`1` 连接/初始化失败；`2` 等待超时/开跑未记录/强制结束未达标；`3` 开始·结束·关闭失败；`5` 已有实例在运行。查看 `logs/run_*.log` 与 `logs/shots/` 对应阶段截图。
+按退出码：`1` 连接/初始化失败；`2` 等待超时/开跑未记录/强制结束未达标/计步后端异常中止；`3` 开始·结束·关闭失败；`5` 已有实例在运行。查看 `logs/run_*.log` 与 `logs/shots/` 对应阶段截图。
 
 ## 文档
 

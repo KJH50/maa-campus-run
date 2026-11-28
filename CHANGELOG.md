@@ -8,6 +8,13 @@
 
 ### Added
 
+- P0 开跑前冷启动就绪校验：`flow.cold_start_run_simulation` 先 `force-stop` 再冷启动 RunSimulation，轮询确认「设备已连接 / 可计步」（也认「计步已启动」「已就绪，可以开始跑步」；文案缺失时退化为「有开始跑步按钮且无未连接/未启用提示」），未就绪按 `run_ready_retries` 再冷启动一次后以退出码 3 结束，不再在设备未连接时白跑一轮。
+- P0 开跑后计步巡检：等待阶段每 2 分钟、轮询阶段每 `run_patrol_seconds`（默认 120 秒）切到 RunSimulation 巡检「运行异常 / 计步后端已停止 / 已停止全部模拟 / 数据与计步未能同步 / 步数保存异常」等致命提示；命中先 3 秒复核（避免 Toast 误判），确认后 `flow.abort_run_abnormal` 立即中止、保存 `run_abnormal` 截图、发 `progress_anomaly` 告警并以退出码 2 标记无效，不再拖到 20 分钟上限。
+- P0「结束 / 确定结束」控件级精确点击：新增 `maa_campus/ui_nodes.py` 解析 `uiautomator dump`，按控件 `bounds` 中心点击；`flow.tap_ui_text` 失败重试 2 次、每次等待 5 秒，点击后按「确认框出现 / 消失」判定是否生效，dump 不是目标 App 界面时绝不乱点，必要时退回原 `CampusRunFinish` 流水线。实测 MuMu/Android 15 的两个特性已一并兼容：(1) `uiautomator dump` 常见「文件已写出、进程以 139(SIGSEGV) 退出」，`adb.uiautomator_dump` 因此只看 XML 不看返回码；(2) 该 Compose 页面底部按钮的 bounds 是 `[0,0][0,0]`，此时改用 OCR 命中文字的设备坐标（720x1280 模型坐标 → 设备像素）并优先对齐到包含它的最小可点击控件中心。
+- P0 准备阶段遮罩弹窗清理：`flow.dismiss_campus_masks` 在登录判定之前先关「待上传记录 / 继续征程 / 更新」等遮罩（只点「稍后 / 取消 / 关闭」这类安全按钮，绝不点「立即更新 / 立即上传」），避免遮罩盖住登录页导致登录状态与页面状态机全部失准。
+- 新增配置：`run_cold_start` / `run_cold_start_wait_seconds` / `run_ready_timeout_seconds` / `run_ready_retries` / `run_patrol_seconds` / `run_patrol_confirm_seconds` / `campus_mask_dismiss` / `finish_ui_tap` / `finish_ui_retries` / `finish_ui_wait_seconds` / `finish_ui_verify_seconds` / `finish_settle_timeout_seconds`（均有默认值，无需写入 `config.json`）。
+- 新增离线测试：`tests/test_ui_nodes.py`（层级解析、bounds 中心、零面积节点、包名过滤）与 `tests/test_flow_p0.py`（就绪校验、冷启动重试、巡检复核与中止、遮罩清理、精确点击重试与回退、结束流程、主流程巡检即中止）。
+
 - 流程级登录检测：每次完整流程开始前先打开健行校园检测登录状态；已登录直接继续，未登录自动进入统一身份认证登录流程，登录失败保存 `campus_login_required` 截图并以退出码 3 结束，不再等到准备校园跑页时才检测。
 - 统一身份认证自动登录：检测到健行校园登录页时，使用 `campus.login` 或环境变量 `MAA_CAMPUS_USERNAME` / `MAA_CAMPUS_PASSWORD` 自动填写用户名/密码并点击登录；支持「一周内免登录」选项；失败时保存 `campus_login_failed` 截图并以退出码 3 结束。
 - 多模拟器登录：`instances[].login` 支持为每台模拟器配置独立账号；实例级环境变量 `MAA_CAMPUS_USERNAME_<实例名>` / `MAA_CAMPUS_PASSWORD_<实例名>`（实例名大写、非字母数字转下划线）优先于全局环境变量；并行时每个子进程独立检测/登录互不影响。
@@ -35,6 +42,9 @@
 
 ### Changed
 
+- 结束跑步改由 `flow.finish_campus_run` 主导：「结束」「确定结束」优先用 uiautomator 精确点击并等待结算；`CampusRunFinish` 流水线保留为兜底（dump 不可用/旧版界面）。结束失败仍保留「先确认是否已结算再重试一次」的逻辑。
+- 准备 RunSimulation 前增加冷启动：`prepare_run_simulation` 先做就绪校验再走 `RunPrepare`，失败提示同步为「未能冷启动 RunSimulation、确认设备已连接/可计步，或未能确认标准路线」。
+- 登录检测前增加遮罩清理：`ensure_campus_login(start_app=True)` 与 `prepare_campus` 打开 App 后先 `dismiss_campus_masks`，重开 App（第 4/7 轮）时再清理一次。
 - 整理校园跑启动逻辑：统一 `CAMPUS_*` 状态标记，`_campus_page_state` 改为单次 OCR 文本扫描分类；`start_campus_run` 增加加载状态识别、未知状态日志、`campus_start_timeout_seconds`（默认 90 秒，空值回退默认）与最多 3 次重试点击；`verify_running` 在启动轮询已确认校园跑状态时跳过重复检查；移除未使用的 `CampusBegin` pipeline 节点链并同步 README/架构文档。
 - 简化为个人项目：移除 `CONTRIBUTING.md`、`CODE_OF_CONDUCT.md`、`SECURITY.md` 及对应链接，不再维护贡献指南/行为准则/安全策略。
 - 重写 `DISCLAIMER.md`：明确用户使用本脚本（含误用、配置错误、操作不当、脚本缺陷等）所进行的一切操作与后果由用户自行承担，作者/维护者不承担任何责任。
@@ -44,6 +54,8 @@
 
 ### Fixed
 
+- 结束按钮偶发点错/点不到：OCR 会把紧邻的说明文字（「结束并恢复」「松手停止移动」）也识别成目标，现改为按 uiautomator 控件 bounds 中心点击，并在点击后校验确认框是否出现/消失，失败重试 2 次。
+- 遮罩弹窗导致误判：启动时的「待上传记录 / 继续征程 / 更新」弹窗会盖住登录页，导致登录检测判成 unknown、准备阶段点不到首页；现于登录判定之前先关闭遮罩。
 - 自动登录误报失败：认证平台已有缓存会话时，点击「进入统一身份认证」会直接完成登录（不显示账号密码页），原逻辑会误报「未进入账号密码页」；现识别到已登录页面即按成功处理。
 - 准备阶段减少重复开销：停止/已完成状态优先由 pipeline `CheckStopState` 处理，Python 仅在 `RunPrepare` 失败时兜底，避免每轮重复 OCR/点击（约省 20~40 秒）。
 - 修复 MuMu 程序化拉起后画面错位（需手动拖动窗口大小才恢复）：连接/启动完成后自动 `show_window` 并对窗口做一次 1px 尺寸 nudge，强制重建渲染表面；已在运行的实例不再重复 `launch`；新增 `refresh_window_on_start`（默认 `true`）。

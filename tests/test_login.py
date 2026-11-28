@@ -181,6 +181,7 @@ def test_ensure_campus_login_opens_app_and_logs_in(monkeypatch):
     ctl = FakeController()
     monkeypatch.setattr(flow, "_campus_login_state", lambda tasker, timeout=10.0: "login")
     monkeypatch.setattr(flow, "auto_login_campus", lambda *a, **k: True)
+    monkeypatch.setattr(flow, "ocr_texts", lambda tasker: [])  # 准备阶段遮罩清理
     monkeypatch.setattr(flow.time, "sleep", lambda seconds: None)
 
     assert flow.ensure_campus_login(object(), ctl, cfg, logging.getLogger("t"),
